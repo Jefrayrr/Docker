@@ -1,0 +1,81 @@
+import { Actor } from 'apify';
+import { PlaywrightCrawler, ProxyConfiguration, RequestQueue } from 'crawlee';
+
+await Actor.init();
+
+const input = await Actor.getInput();
+// Ejemplo de input esperado:
+// {
+//   "startUrls": [
+//     "https://www.indeed.com/jobs?q=software+developer&l=",
+//     "https://www.linkedin.com/jobs/search?keywords=software%20developer"
+//   ],
+//   "maxPagesPerStartUrl": 3,
+//   "proxy": {
+//     "useApifyProxy": true,
+//     "apifyProxyGroups": ["RESIDENTIAL"]
+//   }
+// }
+
+const { startUrls, maxPagesPerStartUrl = 1, proxy } = input;
+
+const proxyConfig = new ProxyConfiguration(proxy);
+
+const requestQueue = await RequestQueue.open();
+
+for (const url of startUrls) {
+    await requestQueue.addRequest({ url, userData: { depth: 0 } });
+}
+
+const crawler = new PlaywrightCrawler({
+    requestQueue,
+    proxyConfiguration: proxyConfig,
+    launchContext: {
+        // Opciones de Playwright, e.g. headless true
+    },
+    handlePageFunction: async ({ page, request, enqueueLinks, log }) => {
+        log.info(`Crawling ${request.url}`);
+
+        // Esperar a que los elementos de oferta estén renderizados
+        await page.waitForSelector('a.jobtitle, .result'); // esto depende del sitio
+        // Extraer la lista de ofertas de la página
+        const offers = await page.$$eval('a.jobtitle, .result', (els) => {
+            return els.map(el => {
+                const title = el.innerText;
+                const href = el.href;
+                // Puedes extraer más info desde el DOM padre o buscar selectores cercanos
+                return { title, href };
+            });
+        });
+
+        for (const offer of offers) {
+            await Actor.pushData({
+                site: request.url,
+                title: offer.title,
+                url: offer.href,
+            });
+        }
+
+        // Paginación: encontrar el enlace “Siguiente” y encolarlo, hasta un límite
+        if (request.userData.depth < maxPagesPerStartUrl) {
+            const nextHref = await page.$eval('a[aria-label="Next"]', a => a.href).catch(() => null);
+            if (nextHref) {
+                await enqueueLinks({
+                    selector: 'a[aria-label="Next"]',
+                    baseUrl: request.url,
+                    transformRequestFunction: req => {
+                        req.userData = { depth: request.userData.depth + 1 };
+                        return req;
+                    }
+                });
+            }
+        }
+    },
+    handleFailedRequestFunction: async ({ request, log }) => {
+        log.error(`Request ${request.url} failed too many times`);
+    },
+});
+
+await crawler.run();
+
+await Actor.exit();
